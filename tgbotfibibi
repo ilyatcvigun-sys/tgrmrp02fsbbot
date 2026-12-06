@@ -8,11 +8,6 @@ from collections.abc import Mapping
 from datetime import datetime, timedelta, time, timezone
 from telegram import Update, Message, ReplyKeyboardMarkup, KeyboardButton, InlineKeyboardButton, InlineKeyboardMarkup, ChatPermissions, WebAppInfo, ForceReply, InputMediaPhoto, InputMediaDocument
 from telegram.ext import Application, CommandHandler, MessageHandler, filters, ContextTypes, ConversationHandler, ChatMemberHandler, CallbackQueryHandler, ApplicationHandlerStop, TypeHandler, ExtBot
-# ВАЖНО: бот работает на PostgreSQL. Модуль db_pg — слой совместимости,
-# который повторяет API sqlite3 (connect / Row / OperationalError /
-# IntegrityError) и на лету переводит запросы в диалект PostgreSQL.
-# Благодаря этому весь остальной код остался без изменений.
-# Строка подключения берётся из переменной окружения DATABASE_URL.
 import db_pg as sqlite3
 import os
 from pathlib import Path
@@ -1777,6 +1772,17 @@ def init_database():
             PRIMARY KEY (user_id, department)
         )
     ''')
+    # Постоянный ID отдела хранится рядом с историческими текстовыми полями.
+    # Старые поля оставлены для совместимости со старыми конфами и Mini App,
+    # но новые операции используют department_id.
+    for col_sql in (
+        "ALTER TABLE users ADD COLUMN department_id INTEGER",
+        "ALTER TABLE user_departments ADD COLUMN department_id INTEGER",
+    ):
+        try:
+            c.execute(col_sql)
+        except sqlite3.OperationalError:
+            pass
     # Жетон необязателен: в конфе можно выключить выдачу (/regfields token off).
     # UNIQUE остаётся — у всех без жетона NULL, это не конфликт.
     try:
@@ -1917,6 +1923,17 @@ def init_database():
                 c.execute('INSERT INTO departments (name) VALUES (?)', (dept,))
             except:
                 pass
+
+    # Однократно заполняем постоянные ID по уже существующим названиям.
+    # В departments.id ID никогда не переиспользуется и не зависит от имени.
+    c.execute('''UPDATE users SET department_id = (
+                    SELECT d.id FROM departments d WHERE d.name = users.department
+                 ) WHERE department_id IS NULL''')
+    c.execute('''UPDATE user_departments SET department_id = (
+                    SELECT d.id FROM departments d WHERE d.name = user_departments.department
+                 ) WHERE department_id IS NULL''')
+    c.execute('CREATE INDEX IF NOT EXISTS idx_users_department_id ON users(department_id)')
+    c.execute('CREATE INDEX IF NOT EXISTS idx_user_departments_department_id ON user_departments(department_id)')
     
     # Добавляем колонки если их нет (для миграции старых БД)
     try:
@@ -1992,15 +2009,59 @@ def get_departments() -> list:
     return depts
 
 
+def get_department_records() -> list:
+    """Отделы с постоянными ID, отсортированные по порядку показа."""
+    conn = sqlite3.connect(DB_FILE)
+    c = conn.cursor()
+    c.execute('SELECT id, name FROM departments ORDER BY COALESCE(sort_order, id), id')
+    rows = [{'id': row[0], 'name': row[1]} for row in c.fetchall()]
+    conn.close()
+    return rows
+
+
+def department_id(value) -> int | None:
+    """Возвращает постоянный ID отдела по ID или текущему названию."""
+    if value in (None, '', 'Не назначен'):
+        return None
+    conn = sqlite3.connect(DB_FILE)
+    c = conn.cursor()
+    if isinstance(value, int) or (isinstance(value, str) and value.isdigit()):
+        c.execute('SELECT id FROM departments WHERE id = ?', (int(value),))
+    else:
+        c.execute('SELECT id FROM departments WHERE name = ?', (value,))
+    row = c.fetchone()
+    conn.close()
+    return row[0] if row else None
+
+
+def department_name(value) -> str:
+    """Получает имя отдела по постоянному ID; имена нужны только для показа."""
+    did = department_id(value)
+    if did is None:
+        return value or 'Не назначен'
+    conn = sqlite3.connect(DB_FILE)
+    c = conn.cursor()
+    c.execute('SELECT name FROM departments WHERE id = ?', (did,))
+    row = c.fetchone()
+    conn.close()
+    return row[0] if row else 'Не назначен'
+
+
 def default_new_user_department() -> str:
-    """Отдел для нового участника — позиция 17 в списке /setdept."""
-    departments = get_departments()
-    if len(departments) >= 17:
-        return departments[16]
-    # В старых базах список может быть короче. Сохраняем именно выбранный
-    # номер, чтобы настройка не потерялась до появления полного списка.
-    logger.warning("Отдел №17 отсутствует в списке, назначен временный отдел '17'")
-    return '17'
+    """Отдел для нового участника — отдел с постоянным ID 15.
+
+    Порядок сортировки и добавление новых отделов не должны менять отдел,
+    который получает пользователь при регистрации.
+    """
+    conn = sqlite3.connect(DB_FILE)
+    c = conn.cursor()
+    c.execute('SELECT name FROM departments WHERE id = ?', (15,))
+    row = c.fetchone()
+    conn.close()
+    if row:
+        return row[0]
+    logger.warning("Отдел с ID 15 отсутствует, новый пользователь останется без отдела")
+    return 'Не назначен'
 
 
 def member_tag_for_registration(nick: str, initials: str) -> str:
@@ -2268,6 +2329,8 @@ def add_user(user_id: int, game_nick: str, callsign: str, token: str = None, tg_
                          WHERE user_id = ?''',
                       (game_nick, callsign, token, tg_username or '', NEW_USER_RANK,
                        default_new_user_department(), user_id))
+            c.execute('''UPDATE users SET department_id = (SELECT id FROM departments WHERE name = department)
+                         WHERE user_id = ?''', (user_id,))
             conn.commit()
             conn.close()
             blocked_users.discard(user_id)
@@ -2279,6 +2342,8 @@ def add_user(user_id: int, game_nick: str, callsign: str, token: str = None, tg_
                   (user_id, game_nick, callsign, token,
                    now_msk_str("%Y-%m-%d %H:%M:%S"), tg_username or "", NEW_USER_RANK,
                    default_new_user_department()))
+        c.execute('''UPDATE users SET department_id = (SELECT id FROM departments WHERE name = department)
+                     WHERE user_id = ?''', (user_id,))
         conn.commit()
         conn.close()
         _open_service_period(user_id, hired_at=now_msk().strftime("%d.%m.%Y"))
@@ -2295,6 +2360,8 @@ def add_user(user_id: int, game_nick: str, callsign: str, token: str = None, tg_
                       (user_id, game_nick, callsign, token,
                        now_msk_str("%Y-%m-%d %H:%M:%S"), NEW_USER_RANK,
                        default_new_user_department()))
+            c.execute('''UPDATE users SET department_id = (SELECT id FROM departments WHERE name = department)
+                         WHERE user_id = ?''', (user_id,))
             conn.commit()
             conn.close()
             _open_service_period(user_id, hired_at=now_msk().strftime("%d.%m.%Y"))
@@ -2332,14 +2399,18 @@ def get_user_data(user_id: int) -> dict:
     keys = row.keys()
     def g(name, default=''):
         return row[name] if name in keys else default
-    depts = user_departments_list(g('user_id'), g('department', 'Не назначен'))
+    primary_id = g('department_id') or department_id(g('department', 'Не назначен'))
+    primary_name = department_name(primary_id) if primary_id else g('department', 'Не назначен')
+    depts = user_departments_list(g('user_id'), primary_name)
     return {
         "user_id": g('user_id'),
         "nick": g('game_nick'),
         "callsign": g('callsign'),
         "token": g('token') or '—',
         "rank": g('rank', 0) or 0,
-        "department": g('department', 'Не назначен'),
+        "department": primary_name,
+        "department_id": primary_id,
+        "department_ids": [department_id(d) for d in depts if department_id(d)],
         "warns": g('warns', '0/0'),
         "ban_status": g('ban_status', 'Нет'),
         "ban_reason": g('ban_reason', ''),
@@ -2365,8 +2436,11 @@ def get_user_data(user_id: int) -> dict:
 def get_extra_departments(user_id: int) -> list:
     conn = sqlite3.connect(DB_FILE)
     c = conn.cursor()
-    c.execute('SELECT department FROM user_departments WHERE user_id = ? ORDER BY department', (user_id,))
-    rows = [r[0] for r in c.fetchall()]
+    c.execute('''SELECT COALESCE(ud.department_id, d.id), COALESCE(d.name, ud.department)
+                 FROM user_departments ud
+                 LEFT JOIN departments d ON d.id = ud.department_id OR d.name = ud.department
+                 WHERE ud.user_id = ? ORDER BY COALESCE(ud.department_id, d.id)''', (user_id,))
+    rows = [r[1] for r in c.fetchall()]
     conn.close()
     return rows
 
@@ -2449,9 +2523,14 @@ def update_user_rank(user_id: int, new_rank: int) -> bool:
 
 def update_user_department(user_id: int, department: str) -> bool:
     """Обновление отдела"""
+    did = department_id(department)
+    if did is None:
+        return False
+    name = department_name(did)
     conn = sqlite3.connect(DB_FILE)
     c = conn.cursor()
-    c.execute('UPDATE users SET department = ? WHERE user_id = ?', (department, user_id))
+    c.execute('UPDATE users SET department = ?, department_id = ? WHERE user_id = ?',
+              (name, did, user_id))
     conn.commit()
     ok = c.rowcount > 0
     conn.close()
@@ -5367,11 +5446,15 @@ async def adepartment(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await update.message.reply_text("❌ Укажите номер.")
             conn.close()
             return
-        depts = get_departments()
-        if 1 <= num <= len(depts):
-            name = depts[num - 1]
-            c.execute('DELETE FROM departments WHERE name = ?', (name,))
-            c.execute('DELETE FROM user_departments WHERE department = ?', (name,))
+        records = get_department_records()
+        selected = next((d for d in records if d['id'] == num), None)
+        if selected is None and 1 <= num <= len(records):
+            selected = records[num - 1]
+        if selected:
+            name = selected['name']
+            c.execute('DELETE FROM departments WHERE id = ?', (selected['id'],))
+            c.execute('DELETE FROM user_departments WHERE department_id = ? OR department = ?',
+                      (selected['id'], name))
             conn.commit()
             await update.message.reply_text(f"✅ Отдел '{name}' удалён.")
         else:
@@ -5388,9 +5471,12 @@ async def adepartment(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await update.message.reply_text("❌ Укажите номер.")
             conn.close()
             return
-        depts = get_departments()
-        if 1 <= num <= len(depts):
-            old_name = depts[num - 1]
+        records = get_department_records()
+        selected = next((d for d in records if d['id'] == num), None)
+        if selected is None and 1 <= num <= len(records):
+            selected = records[num - 1]
+        if selected:
+            old_name = selected['name']
             new_name = ' '.join(context.args[2:])
             c.execute('UPDATE users SET department = ? WHERE department = ?', (new_name, old_name))
             c.execute('UPDATE user_departments SET department = ? WHERE department = ?', (new_name, old_name))
@@ -5401,10 +5487,10 @@ async def adepartment(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await update.message.reply_text("❌ Неверный номер.")
     
     elif action == 'list':
-        depts = get_departments()
+        depts = get_department_records()
         text = "📁 ОТДЕЛЫ:\n━━━━━━━━━━━━━━━━━\n"
-        for i, d in enumerate(depts, 1):
-            text += f"{i}. {d}\n"
+        for d in depts:
+            text += f"ID {d['id']}. {d['name']}\n"
         await update.message.reply_text(text)
     
     elif action == 'find':
@@ -5418,19 +5504,20 @@ async def adepartment(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
         
         arg = ' '.join(context.args[1:]).strip()
-        depts = get_departments()
+        depts = get_department_records()
         target_dept = None
         
         # 1) Пробуем как номер
         if arg.isdigit():
             num = int(arg)
-            if 1 <= num <= len(depts):
-                target_dept = depts[num - 1]
+            target_dept = next((d['name'] for d in depts if d['id'] == num), None)
+            if not target_dept and 1 <= num <= len(depts):
+                target_dept = depts[num - 1]['name']
         
         # 2) Иначе поиск по подстроке (регистронезависимо)
         if not target_dept:
             lower = arg.lower()
-            matches = [d for d in depts if lower in d.lower()]
+            matches = [d['name'] for d in depts if lower in d['name'].lower()]
             if len(matches) == 1:
                 target_dept = matches[0]
             elif len(matches) > 1:
@@ -7556,6 +7643,75 @@ async def awhoprofile(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     await update.message.reply_text(text, parse_mode='HTML')
 
+async def ainitials(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Показать или изменить свои игровые инициалы."""
+    user_id = update.effective_user.id
+    if not get_user_data(user_id):
+        await update.message.reply_text("❌ Сначала зарегистрируйтесь в конференции.")
+        return
+    value = ' '.join(context.args or []).strip()
+    if not value:
+        current = get_initials(user_id)
+        await update.message.reply_text(
+            f"🎖 Игровые инициалы: {current or 'не заданы'}\n"
+            "Изменить: /initials Фамилия Имя Отчество"
+        )
+        return
+    if len(value) > 200:
+        await update.message.reply_text("❌ Максимальная длина — 200 символов.")
+        return
+    fields = [f for f in get_reg_fields() if f['title'] == 'Игровые инициалы']
+    if not fields:
+        await update.message.reply_text("❌ Поле игровых инициалов отключено в этой конференции.")
+        return
+    save_user_fields(user_id, {fields[0]['id']: value})
+    await update.message.reply_text(f"✅ Игровые инициалы изменены: {value}")
+
+
+async def aset_hours(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Восстановить текущие часы, отображаемые в /get. Только главный админ."""
+    admin_id = update.effective_user.id
+    if not is_main_admin(admin_id):
+        await update.message.reply_text("❌ Команда доступна только главному админу.")
+        return
+    args = list(context.args or [])
+    target_id = extract_user_id(update, context)
+    if not target_id and args:
+        target_id = extract_user_id(update, context, args[0])
+        args = args[1:]
+    if isinstance(target_id, str) and target_id.startswith('@'):
+        target_id = await get_target_id(update, context, target_id)
+    if target_id in (None, -1) or not args:
+        await update.message.reply_text("❌ Использование: /sethours <@user|ID> <часы>")
+        return
+    try:
+        hours = float(args[0].replace(',', '.'))
+        if hours < 0 or hours > 1000000:
+            raise ValueError
+    except ValueError:
+        await update.message.reply_text("❌ Количество часов должно быть неотрицательным числом.")
+        return
+    if not get_user_data(target_id):
+        await update.message.reply_text("❌ Пользователь не зарегистрирован.")
+        return
+    started_at = (now_msk().replace(tzinfo=None) - timedelta(hours=hours)).strftime('%Y-%m-%d %H:%M:%S')
+    conn = sqlite3.connect(DB_FILE)
+    c = conn.cursor()
+    c.execute("SELECT id FROM service_periods WHERE user_id = ? AND dismissed_at = '' ORDER BY id DESC LIMIT 1",
+              (target_id,))
+    row = c.fetchone()
+    if row:
+        c.execute('UPDATE service_periods SET started_at = ?, hired_at = ? WHERE id = ?',
+                  (started_at, started_at[:10], row[0]))
+    else:
+        c.execute('INSERT INTO service_periods (user_id, hired_at, dismissed_at, started_at) VALUES (?, ?, \'\', ?)',
+                  (target_id, started_at[:10], started_at))
+    conn.commit()
+    conn.close()
+    log_action(admin_id, 'set_hours', target_id, f'{hours:g} ч.')
+    await update.message.reply_text(f"✅ Время в /get для пользователя восстановлено: {hours:g} ч.")
+
+
 async def asettoken(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Выдача жетона"""
     user_id = update.effective_user.id
@@ -7713,9 +7869,12 @@ async def asetdept(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("❌ Несколько совпадений по нику. Уточните @username или ID.")
         return
     
-    idx = dept_num - 1
-    if idx < 0 or idx >= len(depts):
-        await update.message.reply_text(f"❌ Неверный номер отдела. Допустимо: 1..{len(depts)}.")
+    records = get_department_records()
+    selected = next((d for d in records if d['id'] == dept_num), None)
+    if selected is None and 1 <= dept_num <= len(records):
+        selected = records[dept_num - 1]
+    if selected is None:
+        await update.message.reply_text("❌ Неверный ID отдела.")
         return
     
     target_data = get_user_data(target_id)
@@ -7727,7 +7886,7 @@ async def asetdept(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("❌ Пользователь отключён от бота. Сначала /unblock.")
         return
     
-    new_dept = depts[idx]
+    new_dept = selected['name']
     if not update_user_department(target_id, new_dept):
         await update.message.reply_text("❌ Не удалось обновить отдел (БД).")
         return
@@ -10758,6 +10917,17 @@ def get_user_extra_fields(user_id: int) -> list:
     rows = c.fetchall()
     conn.close()
     return rows
+
+
+def get_initials(user_id: int) -> str:
+    conn = sqlite3.connect(DB_FILE)
+    c = conn.cursor()
+    c.execute('''SELECT uf.value FROM user_fields uf
+                 JOIN reg_fields f ON f.id = uf.field_id
+                 WHERE uf.user_id = ? AND f.title = 'Игровые инициалы' LIMIT 1''', (user_id,))
+    row = c.fetchone()
+    conn.close()
+    return row[0] if row else ''
 
 
 def extra_fields_text(user_id: int) -> str:
@@ -17589,8 +17759,8 @@ async def arankname(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def _dept_target(update: Update, context: ContextTypes.DEFAULT_TYPE, usage: str):
     """Разбор «<user> <номер>» или «(reply) <номер>». Возвращает (target_id, dept) или (None, None)."""
     args = list(context.args or [])
-    depts = get_departments()
-    deps_text = "\n".join(f"{i}. {d}" for i, d in enumerate(depts, 1)) or "— нет отделов"
+    records = get_department_records()
+    deps_text = "\n".join(f"ID {d['id']}: {d['name']}" for d in records) or "— нет отделов"
     if _is_real_reply(update.message):
         target_id = update.message.reply_to_message.from_user.id
         num = _first_int_in_args(args)
@@ -17606,13 +17776,16 @@ async def _dept_target(update: Update, context: ContextTypes.DEFAULT_TYPE, usage
         target_id = await get_target_id(update, context, target_id)
     if not await validate_target(update, target_id):
         return None, None
-    if not (1 <= num <= len(depts)):
-        await update.message.reply_text(f"❌ Неверный номер отдела. Допустимо: 1..{len(depts)}.")
+    selected = next((d for d in records if d['id'] == num), None)
+    if selected is None and 1 <= num <= len(records):
+        selected = records[num - 1]
+    if selected is None:
+        await update.message.reply_text("❌ Неверный ID отдела.")
         return None, None
     if not get_user_data(target_id):
         await update.message.reply_text("❌ Пользователь не зарегистрирован в этой конференции.")
         return None, None
-    return target_id, depts[num - 1]
+    return target_id, selected['name']
 
 
 async def aadddept(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -17634,7 +17807,8 @@ async def aadddept(update: Update, context: ContextTypes.DEFAULT_TYPE):
     else:
         conn = sqlite3.connect(DB_FILE)
         c = conn.cursor()
-        c.execute('INSERT INTO user_departments (user_id, department) VALUES (?, ?)', (target_id, dept))
+        c.execute('INSERT INTO user_departments (user_id, department, department_id) VALUES (?, ?, ?)',
+                  (target_id, dept, department_id(dept)))
         conn.commit()
         conn.close()
     log_action(user_id, 'dept_add', target_id, dept)
@@ -17667,7 +17841,8 @@ async def adeldept(update: Update, context: ContextTypes.DEFAULT_TYPE):
         # Убираем основной: основным становится первый из дополнительных
         extras = get_extra_departments(target_id)
         new_primary = extras[0] if extras else 'Не назначен'
-        c.execute('UPDATE users SET department = ? WHERE user_id = ?', (new_primary, target_id))
+        c.execute('UPDATE users SET department = ?, department_id = ? WHERE user_id = ?',
+                  (new_primary, department_id(new_primary), target_id))
         c.execute('DELETE FROM user_departments WHERE user_id = ? AND department = ?', (target_id, new_primary))
     else:
         c.execute('DELETE FROM user_departments WHERE user_id = ? AND department = ?', (target_id, dept))
@@ -20127,10 +20302,10 @@ def main():
     commands = {
         'start': start, 'info': ainfo, 'help': ahelp, 'profile': aprofile,
         'widget': awidget, 'tower': atower,
-        'stats': astats, 'awards': aawards, 'nick': anick, 'search': asearch,
+        'stats': astats, 'awards': aawards, 'nick': anick, 'initials': ainitials, 'search': asearch,
         'kick': akick, 'ban': aban, 'unban': aunban, 'mute': amute, 'unmute': aunmute, 'warn': awarn,
         'warns': awarns, 'warnlist': awarnlist, 'mywarns': amywarns, 'unwarn': aunwarn, 'unwarnall': aunwarnall,
-        'setrank': asetrank, 'setdept': asetdept, 'settoken': asettoken,
+        'setrank': asetrank, 'setdept': asetdept, 'settoken': asettoken, 'sethours': aset_hours,
         'admins': aadmins, 'userlist': auserlist, 'get': awhoprofile, 'id': aid,
         'amode': aamode, 'point': apoint, 'pointlist': apointlist, 'points': apoints, 'top': atop,
         'reports': areports, 'callsign': acallsign,
