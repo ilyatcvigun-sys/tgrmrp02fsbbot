@@ -3391,6 +3391,7 @@ HELP_SECTIONS = [
         ("help",      "[текст]",               "эта справка (с текстом — поиск команды)", 0),
         ("cancel",     "",                      "прервать начатую форму", 0),
         ("callsign",  "<новый позывной>",      "сменить себе позывной", 0),
+        ("initials",   "<ФИО> | <user> <ФИО>", "изменить игровые инициалы себе; чужому пользователю — с 5 ранга или со спецдопуском", 0),
         ("get",       "+ | - | <user>",        "статистика: + своя (всем), - по ответу, <user> — чужая (с 5 ранга)", 0),
         ("id",        "[user]",                "Telegram ID (свой или чужой)", 0),
         ("pointlist", "[user]",                "поинты и их история", 0),
@@ -7644,17 +7645,44 @@ async def awhoprofile(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(text, parse_mode='HTML')
 
 async def ainitials(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Показать или изменить свои игровые инициалы."""
+    """Показать или изменить игровые инициалы себе или другому пользователю."""
     user_id = update.effective_user.id
     if not get_user_data(user_id):
         await update.message.reply_text("❌ Сначала зарегистрируйтесь в конференции.")
         return
-    value = ' '.join(context.args or []).strip()
+
+    args = list(context.args or [])
+    target_id = user_id
+
+    # Ответ на сообщение задаёт пользователя, которому меняем инициалы.
+    # Без reply первый аргумент считается целью только в явном формате
+    # (@username, числовой ID или t.me/...), чтобы фамилия из обычного
+    # собственного значения не была случайно принята за пользователя.
+    if _is_real_reply(update.message):
+        target_id = extract_user_id(update, context)
+    elif args and (args[0].startswith('@') or args[0].lstrip('-').isdigit() or 't.me/' in args[0]):
+        target_id = extract_user_id(update, context, args.pop(0), ignore_reply=True)
+
+    if isinstance(target_id, str) and target_id.startswith('@'):
+        target_id = await get_target_id(update, context, target_id)
+    if not await validate_target(update, target_id):
+        return
+    if not get_user_data(target_id):
+        await update.message.reply_text("❌ Пользователь не зарегистрирован.")
+        return
+
+    if target_id != user_id and not has_permission(user_id, 'manage_ranks', 'initials'):
+        await update.message.reply_text("❌ Чужие инициалы можно изменять с 5 ранга или со спецдопуском.")
+        return
+
+    value = ' '.join(args).strip()
     if not value:
-        current = get_initials(user_id)
+        current = get_initials(target_id)
+        target_label = "свои" if target_id == user_id else f"пользователя {get_admin_nick(target_id)}"
         await update.message.reply_text(
-            f"🎖 Игровые инициалы: {current or 'не заданы'}\n"
-            "Изменить: /initials Фамилия Имя Отчество"
+            f"🎖 Игровые инициалы ({target_label}): {current or 'не заданы'}\n"
+            "Изменить свои: /initials Фамилия Имя Отчество\n"
+            "Изменить чужие: ответом на сообщение или /initials @user Фамилия Имя Отчество"
         )
         return
     if len(value) > 200:
@@ -7664,8 +7692,14 @@ async def ainitials(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not fields:
         await update.message.reply_text("❌ Поле игровых инициалов отключено в этой конференции.")
         return
-    save_user_fields(user_id, {fields[0]['id']: value})
-    await update.message.reply_text(f"✅ Игровые инициалы изменены: {value}")
+    save_user_fields(target_id, {fields[0]['id']: value})
+    if target_id == user_id:
+        await update.message.reply_text(f"✅ Игровые инициалы изменены: {value}")
+    else:
+        log_action(user_id, 'set_initials', target_id, value)
+        await update.message.reply_text(
+            f"✅ Игровые инициалы пользователя {get_admin_nick(target_id)} изменены: {value}"
+        )
 
 
 async def aset_hours(update: Update, context: ContextTypes.DEFAULT_TYPE):
