@@ -136,6 +136,7 @@ def create_app(*, bot_token, db_file, sqlite3_module, ranks, admin_ids, get_depa
             "rank": row.get('rank') or 0,
             "rank_name": _rank_name(row.get('rank') or 0),
             "department": row.get('department') or 'Не назначен',
+            "department_id": row.get('department_id'),
             "warns": row.get('warns') or '0/0',
             "reg_date": row.get('created_at') or '',
             "blocked": row.get('bot_blocked') == 'Да',
@@ -419,7 +420,9 @@ def create_app(*, bot_token, db_file, sqlite3_module, ranks, admin_ids, get_depa
         if callsign:
             _execute('UPDATE users SET callsign = ? WHERE user_id = ?', (callsign[:32], target_id))
         if department and department in (get_departments() or []):
-            _execute('UPDATE users SET department = ? WHERE user_id = ?', (department, target_id))
+            _execute('''UPDATE users SET department = ?, department_id =
+                        (SELECT id FROM departments WHERE name = ?)
+                        WHERE user_id = ?''', (department, department, target_id))
         if isinstance(rank, int) and rank in ranks:
             _execute('UPDATE users SET rank = ? WHERE user_id = ?', (rank, target_id))
         if hired_at is not None:
